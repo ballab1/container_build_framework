@@ -1,25 +1,11 @@
 # Created by .gitignore support plugin (hsz.mobi)
+.env
 .idea
+.gradle
 *.iml
 *.tgz
 *.zip
 **/*.bak
 *.log
-
-# OSX
-.DS_Store
-.AppleDouble
-.LSOverride
-
-# Linux
-~*
-*~
-.directory
-.Trash-*
-vols/*
-vols-rw/*
-build/container_build_framework*
-**/CRF.properties
-CBF.properties
-scanned.paths
-*.loaded
+*.txt
+*.json

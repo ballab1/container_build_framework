@@ -1,0 +1,395 @@
+#!/bin/echo 'This script cannot be executabled directly. Please source from another script'
+# -*- coding: utf-8 -*-
+#required_libs credentials lib term trap
+
+#----------------------------------------------------------------------------------------------
+#
+# DO NOT ADD "IN-LINE" code to this file. Only functions should be included.
+#
+#  module:  jira.bashlib
+#  purpose: general 'jira' scripts
+#
+#----------------------------------------------------------------------------------------------
+
+#----------------------------------------------------------------------------------------------
+function jira::propFile()
+{
+    echo "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/properties/$(basename "${BASH_SOURCE[0]%.*}").properties"
+}
+#export -f jira::propFile
+
+export JIRA_PROPERTIES_FILE="${JIRA_PROPERTIES_FILE:=$(jira::propFile)}"
+
+#----------------------------------------------------------------------------------------------
+function jira::allfields()
+{
+    jira::GET "$(jira::REST_API)/field"
+}
+#export -f jira::allfields
+
+#----------------------------------------------------------------------------------------------
+function jira::DELETE()
+{
+    jira::io --request DELETE --show-error --write-out '\n%{http_code}\n' "$@"  || return $?
+}
+#export -f jira::DELETE
+
+#----------------------------------------------------------------------------------------------
+function jira::comments()
+{
+    local issue=${1:-?}
+
+    local uri=$(printf '%s/issue/%s/comment' "$(jira::REST_API)" "$issue")
+    jira::GET "$uri"
+}
+#export -f jira::comments
+
+#----------------------------------------------------------------------------------------------
+function jira::delete()
+{
+    local issue=${1:-?}
+
+    local uri=$(printf '%s/issue/%s' "$(jira::REST_API)" "$issue")
+    jira::DELETE "$uri"
+}
+#export -f jira::delete
+
+#----------------------------------------------------------------------------------------------
+function jira::GET()
+{
+    jira::io --request GET "$@" || return $?
+}
+#export -f jira::GET
+
+#----------------------------------------------------------------------------------------------
+function jira::io()
+{
+    local -a args
+    local headers response url
+    local -i status=0
+    local -A links
+    local -a credentials=( $(credentials::get jira "$(jira::HOST)") )
+
+    if [ "${DEBUG:-0}" -eq 0 ]; then
+        credentials+=( '--silent' )
+    else
+        echo "curl $*" >&2
+    fi
+
+    headers=$(mktemp --tmpdir="${TMP_DIR:-/tmp}")
+    args=( "${credentials[@]}" '--header' 'Content-Type: application/json' '--dump-header' "$headers" "$@" )
+    response=$(curl "${args[@]}") && status=$? || status=$?
+
+    if [ "$status" -eq 0 ]; then
+        # Status: 200 OK
+        http_code=$(head -1 "$headers" | sed -Ee 's|^\S+\s+(.+)\r?$|\1|')
+        if [ "${http_code:0:1}" -gt 3 ]; then
+            [ "${DEBUG:-0}" -ne 0 ] && cat  "$headers" >&2
+            status=-1
+        else
+            [ "${DEBUG:-0}" -ne 0 ] && (echo '----------'; echo "$response" ; echo '----------'; echo )  >&2
+            echo -n "$response"
+        fi
+    fi
+    [ "${TMP_DIR:-}" ] || rm "$headers"
+    [ "$status" -ne 0 ] || return 0
+
+    # an error occurred
+    response="$(echo "$response" | head -1)"
+    local errors="$(echo "$response" | grep '<title>' | sed -E 's|^.*<title>(.+)</title>.*$|\1|')"
+    [ -z "$errors" ] && errors="$(echo "$response" | jq --compact-output --monochrome-output '.errors[]?' 2>/dev/null)"
+    [ -z "$errors" ] && errors="$(echo "$response" | jq --compact-output --monochrome-output '.errorMessages[]?' 2>/dev/null)"
+
+    local -a curl_cmd=( 'curl' '--insecure' )
+    for cmd in "$@";do
+        curl_cmd+=( "$(echo "$cmd" | sed 's|\\n| |g')" )
+    done
+    (
+        term::log '***ERROR: failure to complete JIRA API request\n' 'warn'
+        term::log "    error message: $errors"'\n' 'error'
+        term::log "    command:       $(printf '%s ' "${curl_cmd[@]}")"'\n' 'warn'
+        echo
+    ) >&2
+
+    # check that 'term::log' was successful, otherwise, make sure something is echo'd
+    [ $? -eq 0 ] || echo "command:       $(printf '%s ' "${curl_cmd[@]}")\\n    error code:    $errors" >&2
+
+    return 1
+}
+#export -f jira::io
+
+#----------------------------------------------------------------------------------------------
+function jira::issue()
+{
+    local issue=${1:-?}
+
+    local uri=$(printf '%s/issue/%s' "$(jira::REST_API)" "$issue")
+    jira::GET "$uri"
+}
+#export -f jira::issue
+
+#----------------------------------------------------------------------------------------------
+function jira::issueEditMeta()
+{
+    local issue=${1:-?}
+
+    local uri=$(printf '%s/issue/%s/editmeta' "$(jira::REST_API)" "$issue")
+    jira::GET "$uri"
+}
+#export -f jira::issue
+
+#----------------------------------------------------------------------------------------------
+function jira::issueTypeScheme()
+{
+    local uri=$(printf '%s/issuetypescheme' "$(jira::REST_API)")
+    jira::GET "$uri"
+}
+#export -f jira::issueTypeScheme
+
+#----------------------------------------------------------------------------------------------
+# This function will search for artifacts using JQL  (JIRA Query Language) - json query
+# eg:
+# jqlSearch jql file
+function jira::jqlSearch()
+{
+    local -r jql_json=${1:?"ERROR: no jql_json provided to ${FUNCNAME[0]}()!"}
+
+    jira::POST --data "$jql_json" "$(jira::REST_API)/search"
+}
+#export -f jira::jqlSearch
+
+#----------------------------------------------------------------------------------------------
+function jira::listProjects()
+{
+    local expand=${1:-};
+
+    [ "$expand" ] && expand="?$(echo expand=$expand)"
+
+    local uri=$(printf "%s/project%s" "$(jira::REST_API)" "$expand")
+    jira::GET "$uri"
+}
+#export -f jira::listProjects
+
+#----------------------------------------------------------------------------------------------
+function jira::projectInfo()
+{
+    local -r project=${1:-MDT};
+    local -r issueType=${2:-Bug};
+
+    local -r JIRA_PROJECT_INFO_API='issue/createmeta?projectKeys=%s&issuetypeNames=%s&expand=projects.issuetypes.fields'
+    local uri=$(printf "%s/$JIRA_PROJECT_INFO_API" "$(jira::REST_API)" "$project" "$issueType")
+    local response=$(jira::GET $uri)
+
+    jq --compact-output --monochrome-output '.projects[]|select(.key=="'${project}'")' <<< "$response"
+}
+#export -f jira::projectInfo
+
+#----------------------------------------------------------------------------------------------
+function jira::projectTypes()
+{
+    local -r project=${1:-MDT};
+
+    local -r JIRA_PROJECT_INFO_API='issue/createmeta?projectKeys=%s&expand=projects.issuetypes'
+    local uri=$(printf "%s/$JIRA_PROJECT_INFO_API" "$(jira::REST_API)" "$project")
+    local response=$(jira::GET "$uri")
+
+    jq --compact-output --monochrome-output '.projects[]' <<< "$response"
+}
+#export -f jira::projectTypes
+
+#----------------------------------------------------------------------------------------------
+function jira::propertiesFile()
+{
+    echo "${JIRA_PROPERTIES_FILE:=$(jira::propFile)}"
+}
+#export -f jira::propertiesFile
+
+#----------------------------------------------------------------------------------------------
+function jira::POST()
+{
+    jira::io --request POST "$@" || return $?
+}
+#export -f jira::POST
+
+#----------------------------------------------------------------------------------------------
+function jira::PUT()
+{
+    jira::io --request PUT "$@" || return $?
+}
+#export -f jira::PUT
+
+#----------------------------------------------------------------------------------------------
+function jira::remoteLinks()
+{
+    local issue=${1:-?}
+
+    local uri=$(printf '%s/issue/%s/remotelink' "$(jira::REST_API)" "$issue")
+    jira::GET "$uri"
+}
+#export -f jira::remoteLinks
+
+#----------------------------------------------------------------------------------------------
+# This function will search for JIRA issues using JQL  (JIRA Query Language) - json query
+# when there are too many issues (>100), JIRA starts to paginate. This method loops through pages
+# for the output generated by this function:
+#  use < jq --compact-output --monochrome-output --slurp '.' > to process output as an array
+#   or < jq --compact-output --monochrome-output '.' > to process all idividual items
+# argumens:
+#     jira::search jql_json
+#
+function jira::search()
+{
+    local jql_json=${1:?"ERROR: no jql _jsonprovided to ${FUNCNAME[0]}()!"}
+
+    [ "$jql_json" ] || trap::die "JQL search: '$jql_json' not found"
+
+    local -i count i maxResults startAt endAt status
+    local -A fromFields toFields
+    local field fieldInfo json newName results
+    local -a fields
+
+    fieldInfo="$(jira::allfields)"
+    # use 'jq' to return bash Associative arrays with the appropriate key/values
+    mapfile -t fields < <(jq --compact-output --monochrome-output --raw-output '.[]|"[\"\(.name)\"]=\"\(.id)\""' <<< "$fieldInfo")
+    [ "${#fields[*]}" -gt 0 ] && eval "fromFields=( "${fields[@]}" )"
+
+    mapfile -t fields < <(jq --compact-output --monochrome-output --raw-output '.[]|"[\"\(.id)\"]=\"\(.name)\""' <<< "$fieldInfo")
+    [ "${#fields[*]}" -gt 0 ] && eval "toFields=( "${fields[@]}" )"
+
+
+    maxResults=$(jq --compact-output --monochrome-output --raw-output '.maxResults // 0' <<< "$jql_json")
+    startAt=$(jq --compact-output --monochrome-output --raw-output '.startAt // 0' <<< "$jql_json")
+    count=$( jq --compact-output --monochrome-output --raw-output '.fields|length' <<< "$jql_json")
+    if [ "${#fromFields[*]}" -gt 0 ]; then
+        for (( i=0; i<$count; i++ )); do
+            field="$( jq --compact-output --monochrome-output --raw-output '.fields['"$i"']' <<< "$jql_json")"
+            newName="${fromFields[${field}]:-}"
+            [ "$newName" ] || continue
+            echo "field: $field -> $newName" >&2
+            jql_json=$(jq --compact-output --monochrome-output '.fields['"$i"']|="'"$newName"'"' <<< "$jql_json")
+        done
+    fi
+    if [ $maxResults -eq 0 ]; then
+        jql_json=$(jq --compact-output --monochrome-output '. + {maxResults:1000}' <<< "$jql_json")
+        maxResults=1000
+    fi
+
+
+    status=1
+    while true; do
+        results="$(jira::jqlSearch "$jql_json")" && status=$? || status=$?
+        [[ $status -ne 0  ||  -z "${results:-}" ]] && break
+        if [ "$(jq -e 'has("errorMessages")' <<<"$results")" = 'true' ];then
+            term::elog '    errorMessages:\n' 'red'
+            printf '        %s\n' $(jq --raw-output '.errorMessages[]' <<<"$results") >&2
+            break
+        fi
+
+        count=$(jq --compact-output --monochrome-output --raw-output '.issues | length' <<< "$results")
+        total=$(jq --compact-output --monochrome-output --raw-output '.total' <<< "$results")
+        endAt=$(( startAt + count ))
+        [ $(( startAt + endAt )) -eq 0 ] && break
+
+        echo "found issues $startAt :: $endAt" >&2
+        jq --compact-output --monochrome-output '.issues|.[0:'"$count"'][]' <<< "$results" || status=$?
+        [[ $status -ne 0 || $endAt -ge ${total:-0} ]] && break
+
+        jql_json=$(jq --compact-output --monochrome-output ".startAt|=${endAt}" <<< "$jql_json")
+        startAt=$endAt
+    done
+    return $status
+}
+#export -f jira::search
+
+#----------------------------------------------------------------------------------------------
+function jira::supportMaterialsPath()
+{
+    local issue=${1:?"ERROR: No Path provided to ${FUNCNAME[0]}()!"}
+
+    echo "$issue"
+}
+#export -f jira::supportMaterialsPath
+
+#----------------------------------------------------------------------------------------------
+function jira::HOST()
+{
+    if [ "${OPTS['host']:-}" ]; then
+         echo "${OPTS['host']}"
+    else
+        echo "${_JIRA_HOST:=$(lib::getHost"$( jira::SERVER )")}"
+    fi
+}
+#export -f jira::HOST
+
+#----------------------------------------------------------------------------------------------
+function jira::PROD()
+{
+    if [ "${OPTS['prod']:-}" ]; then
+         echo "${OPTS['prod']}"
+    else
+        echo "${_JIRA_PROD:=$(lib::getProperty 'PROD' "$( jira::propertiesFile )")}"
+    fi
+}
+#export -f jira::PROD
+
+#----------------------------------------------------------------------------------------------
+function jira::STAGING()
+{
+    if [ "${OPTS['staging']:-}" ]; then
+         echo "${OPTS['staging']}"
+    else
+         echo "${_JIRA_STAGING:=$(lib::getProperty 'STAGING' "$( jira::propertiesFile )")}"
+    fi
+}
+#export -f jira::STAGING
+
+#----------------------------------------------------------------------------------------------
+function jira::TEST()
+{
+    if [ "${OPTS['test']:-}" ]; then
+         echo "${OPTS['test']}"
+    else
+         echo "${_JIRA_TEST:=$(lib::getProperty 'TEST' "$( jira::propertiesFile )")}"
+    fi
+}
+#export -f jira::TEST
+
+#----------------------------------------------------------------------------------------------
+function jira::REST_API()
+{
+    if [ "${OPTS['rest_api']:-}" ]; then
+         echo "${OPTS['rest_api']}"
+    else
+        echo "${_JIRA_REST_API:=$(lib::getProperty 'REST_API' "$( jira::propertiesFile )")}"
+    fi
+}
+#export -f jira::REST_API
+
+#----------------------------------------------------------------------------------------------
+function jira::SERVER()
+{
+    if [ "${OPTS['server']:-}" ]; then
+         echo "${OPTS['server']}"
+    else
+         echo "${_JIRA_SERVER:=$(lib::getProperty 'SERVER' "$( jira::propertiesFile )")}"
+    fi
+}
+#export -f jira::SERVER
+
+#----------------------------------------------------------------------------------------------
+function jira::USER()
+{
+    if [ "${OPTS['user']:-}" ]; then
+         echo "${OPTS['user']}"
+    else
+         echo "${_JIRA_USER:=$(lib::getProperty 'USER' "$( jira::propertiesFile )")}"
+    fi
+}
+#export -f jira::USER
+
+#----------------------------------------------------------------------------------------------
+function jira::USERID()
+{
+    jira::USER
+}
+#export -f jira::USERID

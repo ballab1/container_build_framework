@@ -1,0 +1,558 @@
+#!/bin/echo 'This script cannot be executabled directly. Please source from another script'
+# -*- coding: utf-8 -*-
+#required_libs crf environ term trap
+
+#----------------------------------------------------------------------------------------------
+#
+#   lib.bashlib: container_build_framework
+#
+#  thanks to Stephen R. Scaffidi for relativize
+#        (https://gist.github.com/hercynium/3899407#file-relpath-bash)
+#
+
+#----------------------------------------------------------------------------------------------
+function lib::checkAppVersion()
+{
+    local app="${1:?}"
+    local reqver="${2:?}"
+
+    if (type "$app" &>/dev/null); then
+        local -a version
+        mapfile -t version < <(echo "$reqver" | awk '{print $0}' RS='.')
+        local -a appver
+        mapfile -t appver < <("$app" --version | awk '{sub(",","",$3);print $3}' | awk '{print $0}' RS='.')
+        if [ "${#appver[*]}" -gt 2 ]; then
+            if [ "${appver[0]}" -gt "${version[0]}" ] || [[ "${appver[0]}" -eq "${version[0]}" && "${appver[1]}" -ge "${version[1]}" ]]; then
+                return 0
+            fi
+        fi
+    fi
+    trap::die "$app not found. Please ensure v${version[*]} or later it is installed and in your path"
+}
+#export -f lib::checkAppVersion
+
+#----------------------------------------------------------------------------------------------
+# Check boolean value
+function lib::checkBoolean()
+{
+    case "${1,,}" in
+        true|1|yes)
+            echo 1
+            return 0;;
+        false|0|no)
+            echo 0
+            return 1;;
+    esac
+    return 255
+}
+#export -f lib::checkBoolean
+
+#----------------------------------------------------------------------------------------------
+function lib::exportFileVars()
+{
+    local -r settings="${1:?"Input parameter 'settings' must be passed to 'function ${FUNCNAME[0]}()'"}"
+    local -r fn="${2:-export}"
+    local -r override="${3:-false}"
+
+    [ -e "$settings" ] || return 0
+
+    # import configuration settings: ignore lines without '=' and commented lines
+
+    while read -r line; do
+        key="$(cut -d '=' -f 1 <<< "$line")"
+        [ "$override" = 'false' ] && [ "${!key:-}" ] && continue
+        eval "$fn $line"
+    done < <(grep '=' "$settings" | grep -Ev '^\s*#' ||:)
+}
+#export -f lib::exportFileVars
+
+#----------------------------------------------------------------------------------------------
+#
+# usage: lib::file_env VAR [DEFAULT]
+#    ie: lib::file_env 'XYZ_DB_PASSWORD' 'example'
+# (will allow for "$XYZ_DB_PASSWORD_FILE" to fill in the value of
+#  "$XYZ_DB_PASSWORD" from a file, especially for Docker's secrets feature)
+#
+function lib::file_env()
+{
+    local -r var="${1:?"Input parameter 'var' must be passed to 'function ${FUNCNAME[0]}()'"}"
+    local def="${2:-}"
+
+    local fileVar="${var}_FILE"
+    if [ "${!var:-}" ] && [ "${!fileVar:-}" ]; then
+        trap::die "both $var and $fileVar are set (but are exclusive) in 'function ${FUNCNAME[0]}()'"
+    fi
+    local val="$def"
+    if [ "${!var:-}" ]; then
+        val="${!var}"
+    elif [ "${!fileVar:-}" ]; then
+        val="$(< "${!fileVar}")"
+    fi
+    export "$var"="$val"
+    unset "$fileVar"
+}
+#export -f lib::file_env
+
+
+#----------------------------------------------------------------------------------------------
+function lib::functions()
+{
+    local -r libdir="${1:?}"
+    local op="${2:-'unset'}"
+
+    [ "$op" = 'unset' ] || op='export'
+    local f
+    while read -r f; do
+       "$op" -f "$f"
+    done < <(grep -E '^function ' "${libdir}"/*.bashlib | sed -re 's|^.*function (.+)\s*\(.+$|\1|')
+}
+#export -f lib::functions
+
+#----------------------------------------------------------------------------------------------
+function lib::fileSha256()
+{
+    local -r filename=${1:?"Input parameter 'filename' must be passed to 'function ${FUNCNAME[0]}()'"}
+
+    if [ -f "$filename" ]; then
+        sha256sum "$filename" | cut -d' ' -f1
+    fi
+}
+#export -f lib::fileSha256
+
+#----------------------------------------------------------------------------------------------
+function lib::getFiles()
+{
+    local -r dir=${1:?"Input parameter 'dir' must be passed to 'function ${FUNCNAME[0]}()'"}
+    local -r filter=${2:-}
+
+    [ -d "$dir" ] || return 0
+
+    # ignore hidden files and ~files
+    for file in $(find "$dir" -maxdepth 1 -and ! -name '.*' -and ! -name '~*' -and \( -type f -or -type l \) | sort); do
+        if [ "$filter" ]; then
+            ("$filter" "$file" && echo "$file") ||:
+        else
+            echo "$file"
+        fi
+    done
+    return 0
+}
+#export -f lib::getFiles
+
+#----------------------------------------------------------------------------------------------
+function lib::getGroupInfo()
+{
+    # shellcheck disable=SC2119
+    local -r group=${1:-$(lib::getGroupNameOfUser)}
+    local -r extended=${2:-}
+
+    if [ -z "$extended" ]; then
+        (getent 'group' "$group" | cut -d: -f1) || true
+    else
+        (getent 'group' "$group" | awk -F ':' '{ printf "%s(%s)",$1,$3 }') || true
+    fi
+}
+#export -f lib::getGroupInfo
+
+#----------------------------------------------------------------------------------------------
+# shellcheck disable=SC2120
+function lib::getGroupNameOfUser()
+{
+    # shellcheck disable=SC2119
+    local -r user=${1:-$(crf::currentUser)}
+
+    local gid=''
+    if gid="$(getent 'passwd' "$user")" ; then
+        gid="$(echo "$gid" | cut -d: -f4)"
+    fi
+    if [ "$gid" ] && gid="$(getent 'group' "$gid")"; then
+        echo "$gid" | cut -d: -f1
+    fi
+}
+#export -f lib::getGroupNameOfUser
+
+#----------------------------------------------------------------------------------------------
+function lib::getGID()
+{
+    # shellcheck disable=SC2119
+    local -r group=${1:-$(lib::getGroupNameOfUser)}
+
+    lib::lookupId "$group" 'group'
+}
+#export -f lib::getGID
+
+#----------------------------------------------------------------------------------------------
+function lib::getHost()
+{
+    local -r server=${1:?"Input parameter 'server' must be passed to 'function ${FUNCNAME[0]}()'"}
+
+    # from:  https://stackoverflow.com/questions/6174220/parse-url-in-shell-script
+    local -r URI_REGEX='^(([^:/?#]+)://)?(((([^:/?#]+)@)?([^:/?#]+)(:([0-9]+))?))?((/|$)([^?#]*))(\?([^#]*))?(#(.*))?$'
+    #                    ||            |  |||            |         | |            ||    |        |  |        | |
+    #                    ||            |  |||            |         | |            ||    |        |  |        | |
+    #                    |2 scheme     |  ||6 userinfo   7 host    | 9 port       ||    12 rpath |  14 query | 16 fragment
+    #                    1 scheme:     |  |5 userinfo@             8 :...         ||             13 ?...     15 #...
+    #                                  |  4 authority                             |11 / or end-of-string
+    #                                  3  //...                                   10 path
+    if [[ "$server" =~ $URI_REGEX ]]; then
+        echo "${BASH_REMATCH[7]}"
+
+    elif grep -Eq '^[^ :/?#]+$' <<< "$server"; then
+        echo "$server"
+
+    fi
+    return 0
+}
+#export -f lib::getHost
+
+#----------------------------------------------------------------------------------------------
+function lib::getProperty()
+{
+    local -r prop=${1:?"Input parameter 'prop' must be passed to 'function ${FUNCNAME[0]}()'"}
+    local -r file=${2:?"Input parameter 'file' must be passed to 'function ${FUNCNAME[0]}()'"}
+    local -r default_val=${3:-}
+
+    # get definition from property file
+    if [ ! -e "$file" ]; then
+        [ -z "${default_val:-}" ] || echo "$default_val"
+        return 0
+    fi
+
+    local -i status
+    local -r val="$( grep -E -e "^${prop}\\s*=" "$file" )" && status=$? || status=$?
+
+    # only report eval'd string (after removing 'prop=' prefix) if something was found
+    if [ $status -eq 0 ] && [ "${val:-}" ]; then
+        eval 'echo' "${val#*=}"
+        return 0
+    elif [ "${default_val:-}" ]; then
+        echo "$default_val"
+        return 0
+    fi
+    return $status
+}
+#export -f lib::getProperty
+
+#----------------------------------------------------------------------------------------------
+function lib::getUserInfo()
+{
+    local -r user=${1:-$(crf::currentUser)}
+    local -r extended=${2:-}
+
+    if [ -z "$extended" ]; then
+        (getent 'passwd' "$user" | cut -d: -f1) || true
+    else
+        (getent 'passwd' "$user" | awk -F ':' '{ printf "%s(%s)",$1,$3 }') || true
+    fi
+}
+#export -f lib::getUserInfo
+
+#----------------------------------------------------------------------------------------------
+function lib::getUID()
+{
+    local -r user=${1:-$(crf::currentUser)}
+
+    lib::lookupId "$user" 'passwd'
+}
+#export -f lib::getUID
+
+#----------------------------------------------------------------------------------------------
+function lib::indirectReference()
+{
+    local -r key=${1:?"Input parameter 'key' must be passed to 'function ${FUNCNAME[0]}()'"}
+    local -r ahash=${2:?"Input parameter 'ahash' must be passed to 'function ${FUNCNAME[0]}()'"}
+    local -r default="${3:-}"
+
+    local val=$( eval "echo \${$ahash[$key]:-}" )
+    [ "$val" ] || [ -z "$default" ] || val="$default"
+    echo "$val"
+}
+
+#----------------------------------------------------------------------------------------------
+function lib::intersect()
+{
+    local -r a1=${1:?"Input parameter 'a1' must be passed to 'function ${FUNCNAME[0]}()'"}
+    local -r a2=${2:?"Input parameter 'a2' must be passed to 'function ${FUNCNAME[0]}()'"}
+
+    # find entries of a1 which are in a2
+    local -a common=()
+    for item in $a1; do
+        for ref in $a2; do
+            if [ "$item" = "$ref" ]; then
+                common+=( "$item" )
+                break
+            fi
+        done
+    done
+    [ ${#common[*]} -eq 0 ] || echo "${common[*]}"
+}
+#export -f lib::intersect
+
+#----------------------------------------------------------------------------------------------
+function lib::isActionFile()
+{
+    local -r file=${1:?"Input parameter 'file' must be passed to 'function ${FUNCNAME[0]}()'"}
+
+    local os_id="$( environ::OSid )"
+    local _extension="${file##*.}"
+    case "${_extension,,}" in
+        alpine)        [ "$os_id" = "$_extension" ];;
+        centos)        [ "$os_id" = "$_extension" ];;
+        fedora)        [ "$os_id" = "$_extension" ];;
+        ubuntu)        [ "$os_id" = "$_extension" ];;
+        i386-ubuntu)   [ "$os_id" = 'ubuntu' ];;
+        windows)       [ "$os_id" = "$_extension" ];;
+        *)                                     true;;
+    esac
+}
+#export -f lib::isActionFile
+
+#----------------------------------------------------------------------------------------------
+function lib::lookupId()
+{
+    local -r entry=${1:?"Input parameter 'entry' must be passed to 'function ${FUNCNAME[0]}()'"}
+    local -r database=${2:?"Input parameter 'database' must be passed to 'function ${FUNCNAME[0]}()'"}
+    local -r default=${3:-}
+
+    local id=''
+    id="$(getent "$database" "$entry" 2>/dev/null)" || id=''
+    [[ "${id:-}" =~ 'Try '* ]] && id=''
+    [ -z "${id:-}" ] || id=$(echo "$id" | cut -d: -f3)
+
+    if [ -z "${id:-}" ] && [ -n "$default" ]; then
+        id=$default
+    fi
+    echo "${id:-}"
+}
+#export -f lib::lookupId
+
+#----------------------------------------------------------------------------------------------
+function lib::normalizePath()
+{
+    local path="${1:?"Input parameter 'path' must be passed to 'function ${FUNCNAME[0]}()'"}"
+
+    # Replace all '//' sequences with '/'
+    path="${path//\/\///}"
+
+    # Replace all /./ sequences with '/'
+    path="${path//\/.\///}"
+    if [ ${#path} -gt 2 ]; then
+        [ "${path:${#path}-2:2}" = '/.' ] && path="${path::-2}"
+        [ "${path::2}" = './' ] && path="${path:2}"
+    fi
+
+    # Remove dir/.. sequences.
+    local regex='([^/][^/]*/\.\./)'
+    while [[ "$path" =~ $regex ]]; do
+        path="${path/${BASH_REMATCH[0]}/}"
+    done
+
+    if [ "$path" = '/' ]; then
+        echo "$path"
+    else
+        echo "${path%/}"
+    fi
+}
+#export -f lib::normalizePath
+
+#----------------------------------------------------------------------------------------------
+function lib::primaryPid()
+{
+    local -r cmdName=${1:?"Input parameter 'cmdName' must be passed to 'function ${FUNCNAME[0]}()'"}
+
+    ps -o pid,ppid,comm | \
+    grep -E " $cmdName"'$' | \
+    grep -vE ' grep$' | \
+    awk '{ pids[$1]=$2 } END { for (pid in pids) { id = pids[pid]; if (! pids[id]) { print pid } } }'
+}
+#export -f lib::primaryPid
+
+#----------------------------------------------------------------------------------------------
+function lib::pidAncestors()
+{
+    local -ri pid=${1:-$$}
+    local -r pidList="${2:-$(ps -eao pid,ppid | awk '{ if (NR > 1) { print "[" $1 "]=" $2 } }')}"
+
+    if [ "$pid" -ne 0 ]; then
+        eval "local -rA pids=($pidList)"
+        #shellcheck disable=SC2154,SC2046
+        printf '%s,%d' $(lib::pidAncestors "${pids[$pid]}" "$pidList") "$pid"
+    else
+        printf '%d' "$pid"
+    fi
+}
+#export -f lib::pidAncestors
+
+#----------------------------------------------------------------------------------------------
+function lib::relativize()
+{
+    local pos="${1:?"Input parameter 'pos' must be passed to 'function ${FUNCNAME[0]}()'"}"
+    local ref="${2:?"Input parameter 'ref' must be passed to 'function ${FUNCNAME[0]}()'"}"
+
+    local down=''
+
+    pos="$(lib::normalizePath "$pos")"
+    ref="$(lib::normalizePath "$ref")"
+
+    while :; do
+        [ "$ref" = '/' ] && break
+        case "$pos" in
+            $ref/*) break;;
+        esac
+        down="../$down"
+        ref=${ref%/*}
+    done
+
+    echo "$down${pos##$ref/}"
+}
+#export -f lib::relativize
+
+#----------------------------------------------------------------------------------------------
+function lib::removeProperty()
+{
+    local -r key="${1:?"Input parameter 'key' must be passed to 'function ${FUNCNAME[0]}()'"}"
+    local -r config_file="${2:?"Input parameter 'config_file' must be passed to 'function ${FUNCNAME[0]}()'"}"
+
+    [ -f "$config_file" ] || trap::die 'Property file does not exist'
+    if grep -qE "^\\s*${key}\\s*=" "$config_file" ; then
+        sed -i "s|^$key=.*$||" "$config_file"
+    fi
+}
+#export -f lib::removeProperty
+
+#----------------------------------------------------------------------------------------------
+function lib::saveMultiLineRecords()
+{
+    local numRecs=${1:?}
+    local delimStr=${2:?}
+    local file=${3:?}
+
+    if [ -e "$file" ]; then
+        # save the last numRecs sections of $file  (as in 'tail -$numRecs')
+        local -i offs=$(( $(grep -n "$delimStr" "$file" | cut -d ':' -f 1 | tail "-${numRecs}" | head -n 1) - 1 ))
+        [ ${offs:-0} -le 0 ] || sed -i -e "1,$offs d" "$file"
+    fi
+}
+#export -f lib::saveMultiLineRecords
+
+#----------------------------------------------------------------------------------------------
+function lib::updateConfigFromENV()
+{
+    local -r env_prefix="${1:?"Input parameter 'env_prefix' must be passed to 'function ${FUNCNAME[0]}()'"}"
+    local -r config_file="${2:?"Input parameter 'config_file' must be passed to 'function ${FUNCNAME[0]}()'"}"
+    local -r must_exist=${3:-}
+    [ -f "$config_file" ] || trap::die 'Property file does not exist'
+
+    for key in $(env | grep -E "^$env_prefix"); do
+        key="${key#$env_prefix}"
+        local val=${key##*=}
+        key=${key%%=*}
+        key=${key,,}
+        key=${key//_/.}
+        lib::updatePropertyFile "$key" "$val" "$config_file" "${must_exist:-}"
+    done
+}
+#export -f lib::updateConfigFromENV
+
+#----------------------------------------------------------------------------------------------
+function lib::updateFile()
+{
+    local -r tmp_file=${1:?}
+    local -r org_file=${2:?}
+
+    # if there are no changes, delete tmp file
+    if [ "$(lib::fileSha256 "$org_file")" = "$(lib::fileSha256 "$tmp_file")" ]; then
+        rm "$tmp_file"
+        return 0   # no updates
+    fi
+
+    # otherwise rename 'org_file' to ~org_file.YYYYMMDDhhmmss.bak and rename tmp_file to 'org_file'
+    # create backup of org_file before we update it
+    term::log "INFO: updating ${org_file}"'\n' 'white'
+    if [ -f "$org_file" ]; then
+        local backup="${org_file%.*}.$(date +"%Y%m%d%H%M%S").${org_file##*.}.bak"
+        backup="$(dirname "$backup")/~$(basename "$backup")"
+        mv "$org_file" "$backup"
+    fi
+    mv "$tmp_file" "$org_file"   # file updated
+    return 0
+}
+
+#----------------------------------------------------------------------------------------------
+function lib::updatePropertyFile()
+{
+    local -r key="${1:?"Input parameter 'key' must be passed to 'function ${FUNCNAME[0]}()'"}"
+    local -r val="${2:?"Input parameter 'val' must be passed to 'function ${FUNCNAME[0]}()'"}"
+    local -r config_file="${3:?"Input parameter 'config_file' must be passed to 'function ${FUNCNAME[0]}()'"}"
+    local -r must_exist=${4:-}
+    [ -f "$config_file" ] || trap::die 'Property file does not exist'
+
+    if [[ "$val" ]]; then
+        if grep -qE "^\\s*${key}\\s*=" "$config_file" ; then
+            sed -i "s|^$key=.*$|$key=$val|" "$config_file"
+        elif [ "${must_exist:-}" ]; then
+            echo "$key=$val" >> "$config_file"
+        fi
+    fi
+}
+#export -f lib::updatePropertyFile
+
+#----------------------------------------------------------------------------------------------
+function lib::updateProperties()
+{
+    local -r config_file="${1:?"Input parameter 'config_file' must be passed to 'function ${FUNCNAME[0]}()'"}"
+    shift
+    local -a in_array=( "$@" )
+
+    [ -f "$config_file" ] || trap::die 'Property file does not exist'
+    if [ ${#in_array[*]} -gt 0 ]; then
+        for entry in "${in_array[@]}"; do
+            lib::updatePropertyFile "${entry%%=*}" "${entry##*=}" "$config_file"
+        done
+    fi
+}
+#export -f lib::updateProperties
+
+#----------------------------------------------------------------------------------------------
+# urldecode <string>
+function lib::urldecode()
+{
+    local url_encoded="${1//+/ }"
+    printf '%b' "${url_encoded//%/\\x}"
+}
+
+#----------------------------------------------------------------------------------------------
+# urlencode <string>
+function lib::urlencode()
+{
+    local length="${#1}"
+    for (( i = 0; i < length; i++ )); do
+        local c="${1:i:1}"
+        case $c in
+            [a-zA-Z0-9.~_-]) printf '%s' "$c" ;;
+            *) printf '%%%02X' "'$c" ;;
+        esac
+    done
+}
+
+#----------------------------------------------------------------------------------------------
+function lib::yamlToJson()
+{
+    local -r yamlFile=${1:?}
+    local python="$(which python ||:)"
+    [ "$python" ] || python="$(which python3 ||:)"
+    local -ar YAML_TO_JSON=( "$python" '-c' 'import sys, yaml, json; json.dump(yaml.safe_load(sys.stdin), sys.stdout)' )
+
+    if [ -e "$yamlFile"  ]; then
+        "${YAML_TO_JSON[@]}" < "$yamlFile"
+
+    elif [[ "$yamlFile" == http* ]]; then
+        "${YAML_TO_JSON[@]}" <<< "$(curl --insecure --silent --request GET "$yamlFile")"
+
+    else
+        "${YAML_TO_JSON[@]}" <<< "$yamlFile"
+    fi
+}
+#export -f lib::yamlToJson
+#----------------------------------------------------------------------------------------------
+

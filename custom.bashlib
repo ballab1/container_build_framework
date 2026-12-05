@@ -1,0 +1,24 @@
+#!/bin/echo 'This script cannot be executabled directly. Please source from another script'
+# -*- coding: utf-8 -*-
+#required_libs git
+
+#----------------------------------------------------------------------------------------------
+#
+#   custom.bashlib; custom abstractions to allow other modules to be more generic
+#
+
+#----------------------------------------------------------------------------------------------
+function custom::cbfVersion()
+{
+    (cd container_build_framework; git::HEAD)
+}
+#export -f custom::cbfVersion
+
+#----------------------------------------------------------------------------------------------
+function custom::storage()
+{
+    echo 'GitHub'
+}
+#export -f custom::storage
+
+#----------------------------------------------------------------------------------------------
