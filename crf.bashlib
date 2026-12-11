@@ -251,17 +251,17 @@ function crf::prepareEnvironment()
 
         # make functions available which are needed by crf::runScript "$_name"
         export -f cbf::propertiesFile
-        export -f crf::alreadyFixed
         export -f crf::BIN
-        export -f crf::currentUser
         export -f crf::ENV
-        export -f crf::fixupDirectory
         export -f crf::LIB
-        export -f crf::propertiesFile
         export -f crf::RT_ENVIRON
         export -f crf::RT_ENVIRON_PREFIX
-        export -f crf::runtimeProperty
         export -f crf::STARTUP
+        export -f crf::alreadyFixed
+        export -f crf::currentUser
+        export -f crf::fixupDirectory
+        export -f crf::propertiesFile
+        export -f crf::runtimeProperty
         export -f environ::OSid
         export -f lib::file_env
         export -f lib::functions
