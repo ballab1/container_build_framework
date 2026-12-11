@@ -195,7 +195,7 @@ function registry::getLinks()
     # headers:   'Link: </v2/_catalog?last=alpine%2Fphpmyadmin%2F5.0.2&n=100>; rel="next"'
     local -r headers="${1:?}"
 
-    sed -E -e 's|^Link:\s*</v2/(.*)>;\s*rel="(.+)".*$|["\2"]="/\1"|' <<< "$headers"
+    sed -E -e 's|^[Ll]ink:\s*</v2/(.*)>;\s*rel="(.+)".*$|["\2"]="/\1"|' <<< "$headers"
 }
 #export -f registry::getLinks
 
@@ -230,7 +230,7 @@ function registry::io()
         echo -n "$response"
 
         #  Link: </v2/_catalog?last=docker.io%2Fapm-server&n=100>; rel="next"
-        text="$(grep -E '^Link:' "$headers")"
+        text="$(grep -E '^[Ll]ink:' "$headers")"
         [ "${text:-}" ]  || break
         eval "links=( $(registry::getLinks "$text") )"
         url="${links['next']:-}"
